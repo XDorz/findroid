@@ -34,6 +34,7 @@ import androidx.media3.common.util.Clock
 import androidx.media3.common.util.ListenerSet
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.Util
+import dev.jdtech.jellyfin.player.local.BuildConfig
 import dev.jdtech.mpv.MPVLib
 import dev.jdtech.mpv.MPVLib.MpvEvent
 import dev.jdtech.mpv.MPVLib.MpvFormat
@@ -154,6 +155,12 @@ private constructor(
         var hwDec: String = "mediacodec"
             private set
 
+        /**
+         * Whether configurations known to be broken on this device are replaced with working ones.
+         */
+        var applyDeviceWorkarounds: Boolean = true
+            private set
+
         fun setAudioAttributes(audioAttributes: AudioAttributes, handleAudioFocus: Boolean) =
             apply {
                 this.audioAttributes = audioAttributes
@@ -183,7 +190,20 @@ private constructor(
 
         fun setHwDec(hwDec: String) = apply { this.hwDec = hwDec }
 
-        fun build() = MPVPlayer(this)
+        fun setApplyDeviceWorkarounds(applyDeviceWorkarounds: Boolean) = apply {
+            this.applyDeviceWorkarounds = applyDeviceWorkarounds
+        }
+
+        fun build(): MPVPlayer {
+            if (applyDeviceWorkarounds) {
+                audioOutput = MPVDeviceWorkarounds.getWorkingAudioOutput(audioOutput)
+                val (workingVideoOutput, workingHwDec) =
+                    MPVDeviceWorkarounds.getWorkingVideoConfig(videoOutput, hwDec)
+                videoOutput = workingVideoOutput
+                hwDec = workingHwDec
+            }
+            return MPVPlayer(this)
+        }
     }
 
     init {
@@ -194,6 +214,12 @@ private constructor(
 
         mpvLib =
             MPVLib.create(context) ?: throw IllegalStateException("MPVLib.create() returned null")
+
+        // Only forward info, warning and error messages to logcat on release builds. Debug builds
+        // keep mpv's verbose default.
+        if (!BuildConfig.DEBUG) {
+            mpvLib.requestLogMessages("info")
+        }
 
         // General
         mpvLib.setOptionString("config", "yes")
@@ -565,25 +591,6 @@ private constructor(
      */
     private fun selectTrack(trackType: MPVTrackType, id: String) {
         mpv.setPropertyString(trackType.type, id)
-    }
-
-    /** The value for mpv's `vid` property that [trackSelectionParameters] asks for. */
-    private fun videoTrackSelection(): String {
-        if (
-            trackSelectionParameters.disabledTrackTypes.any {
-                MPVTrackType.fromMedia3TrackType(it) == MPVTrackType.VIDEO
-            }
-        ) {
-            return "no"
-        }
-        for ((key) in trackSelectionParameters.overrides) {
-            if (MPVTrackType.fromMedia3TrackType(key.type) == MPVTrackType.VIDEO) {
-                key.getFormat(0).id?.let {
-                    return it
-                }
-            }
-        }
-        return "auto"
     }
 
     // Timeline wrapper
@@ -1584,10 +1591,6 @@ private constructor(
                 mpv.attachSurface(holder.surface)
                 mpv.setOptionString("force-window", "yes")
                 mpv.setOptionString("vo", videoOutput)
-                // The detach deselected the video track (vid=no); select what the track selection
-                // parameters ask for again, or a re-attached surface (rotation, split-screen,
-                // return from Home) comes back with video off.
-                selectTrack(MPVTrackType.VIDEO, videoTrackSelection())
             }
 
             /**
@@ -1619,9 +1622,6 @@ private constructor(
              * @param holder The SurfaceHolder whose surface is being destroyed.
              */
             override fun surfaceDestroyed(holder: SurfaceHolder) {
-                // Deselect video before mpv loses the surface: a core rendering into a dying
-                // surface is what hangs the exit path.
-                selectTrack(MPVTrackType.VIDEO, "no")
                 mpv.setOptionString("vo", "null")
                 mpv.setOptionString("force-window", "no")
                 mpv.detachSurface()
